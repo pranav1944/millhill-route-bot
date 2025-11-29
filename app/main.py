@@ -2,24 +2,29 @@ import os
 import httpx
 from fastapi import FastAPI, Form
 from fastapi.responses import Response
-from datetime import datetime, timezone, timedelta
 
 # ============================
-# CONFIG – PUT YOUR KEY HERE
+# CONFIG – TfL key + station IDs
 # ============================
 
+# TfL APP KEY comes from environment (set this on Render as TFL_APP_KEY)
 TFL_APP_KEY = os.environ.get("TFL_APP_KEY", "")
 
 # StopPoint IDs (Northern line)
 LONDON_BRIDGE_ID = "940GZZLULNB"
 CAMDEN_TOWN_ID = "940GZZLUCTN"
 FINCHLEY_CENTRAL_ID = "940GZZLUFYC"
+WATERLOO_ID = "940GZZLUWLO"  # Waterloo (Northern line platforms)
 
 # Your real travel times (minutes)
 WALK_TO_LB_MIN = 10
-LB_TO_CAMDEN_MIN = 15
-LB_TO_FINCHLEY_MIN = 30
 
+LB_TO_CAMDEN_MIN = 15          # London Bridge → Camden Town
+LB_TO_FINCHLEY_MIN = 30        # London Bridge → Finchley Central
+
+LB_TO_WATERLOO_JUB_MIN = 4     # Jubilee LB → Waterloo
+WATERLOO_INTERCHANGE_MIN = 4   # walking/change time at Waterloo
+WATERLOO_TO_MHE_MIN = 30       # Waterloo → Mill Hill East (Northern)
 
 app = FastAPI()
 
@@ -71,17 +76,16 @@ def mins_from_secs(secs):
 # ============================
 
 def compute_best_route_message() -> str:
-    now = datetime.now(timezone.utc)
-
-    # 1) Fetch arrivals
+    # 1) Fetch arrivals for all key Northern stops
     lb_arr = northern_only(get_arrivals(LONDON_BRIDGE_ID))
     camden_arr = northern_only(get_arrivals(CAMDEN_TOWN_ID))
     finchley_arr = northern_only(get_arrivals(FINCHLEY_CENTRAL_ID))
+    waterloo_arr = northern_only(get_arrivals(WATERLOO_ID))
 
-    if not lb_arr and not camden_arr and not finchley_arr:
+    if not lb_arr and not camden_arr and not finchley_arr and not waterloo_arr:
         return "I can't see any Northern line data right now. Try again in a moment."
 
-    # 2) DIRECT option: Mill Hill East from London Bridge
+    # ---------- DIRECT OPTION (London Bridge → Mill Hill East) ----------
     direct_wait = None
     direct_summary = "No direct Mill Hill East trains from London Bridge."
 
@@ -90,22 +94,26 @@ def compute_best_route_message() -> str:
         best = None
         for a in direct_candidates:
             secs = a.get("timeToStation", 0)
-            # must be at least WALK_TO_LB_MIN away to reach the station in time
+            # must have at least WALK_TO_LB_MIN minutes to get to LB
             if secs < WALK_TO_LB_MIN * 60:
                 continue
             if best is None or secs < best.get("timeToStation", 999999):
                 best = a
         if best:
             direct_wait = mins_from_secs(best["timeToStation"])
-            direct_summary = f"Direct: Mill Hill East train in ~{direct_wait} min from London Bridge."
+            direct_summary = (
+                f"Direct: Mill Hill East train in ~{direct_wait} min "
+                f"from London Bridge."
+            )
 
-    # 3) CAMDEN option: any MHE train at Camden
+    # ---------- CAMDEN OPTION ----------
     camden_wait = None
     camden_summary = "No Mill Hill East trains at Camden Town."
 
-    # you reach Camden in walk + LB_TO_CAMDEN_MIN
+    # time you need from office to Camden (walk + LB→Camden)
     min_camden_secs = (WALK_TO_LB_MIN + LB_TO_CAMDEN_MIN) * 60
     camden_mhe = [a for a in camden_arr if is_mill_hill_east(a)]
+
     if camden_mhe:
         best = None
         for a in camden_mhe:
@@ -118,19 +126,20 @@ def compute_best_route_message() -> str:
             camden_wait = mins_from_secs(best["timeToStation"])
             camden_summary = (
                 f"Via Camden Town: Mill Hill East train in ~{camden_wait} min "
-                f"(you change at Camden)."
+                f"(change at Camden)."
             )
 
-    # 4) FINCHLEY option: requires High Barnet branch + MHE at Finchley
+    # ---------- FINCHLEY OPTION ----------
     finchley_wait = None
     finchley_summary = "No Mill Hill East trains at Finchley Central."
 
-    has_high_barnet_from_lb = any(is_high_barnet_branch(a) for a in lb_arr)
+    # must have at least one High Barnet branch train from LB (otherwise you can't reach Finchley)
+    has_high_barnet = any(is_high_barnet_branch(a) for a in lb_arr)
 
     min_finchley_secs = (WALK_TO_LB_MIN + LB_TO_FINCHLEY_MIN) * 60
     finchley_mhe = [a for a in finchley_arr if is_mill_hill_east(a)]
 
-    if has_high_barnet_from_lb and finchley_mhe:
+    if has_high_barnet and finchley_mhe:
         best = None
         for a in finchley_mhe:
             secs = a.get("timeToStation", 0)
@@ -142,10 +151,39 @@ def compute_best_route_message() -> str:
             finchley_wait = mins_from_secs(best["timeToStation"])
             finchley_summary = (
                 f"Via Finchley Central: Mill Hill East train in ~{finchley_wait} min "
-                f"(you need a High Barnet branch train from London Bridge)."
+                f"(change at Finchley; needs High Barnet branch)."
             )
 
-    # 5) Choose the smallest wait time
+    # ---------- WATERLOO OPTION (Jubilee + change + Northern) ----------
+    waterloo_wait = None
+    waterloo_summary = "No Mill Hill East trains at Waterloo."
+
+    # total time from office to being on Northern platform at Waterloo:
+    # walk → LB, Jubilee to Waterloo, change at Waterloo
+    min_waterloo_secs = (
+        WALK_TO_LB_MIN
+        + LB_TO_WATERLOO_JUB_MIN
+        + WATERLOO_INTERCHANGE_MIN
+    ) * 60
+
+    waterloo_mhe = [a for a in waterloo_arr if is_mill_hill_east(a)]
+
+    if waterloo_mhe:
+        best = None
+        for a in waterloo_mhe:
+            secs = a.get("timeToStation", 0)
+            if secs < min_waterloo_secs:
+                continue
+            if best is None or secs < best.get("timeToStation", 999999):
+                best = a
+        if best:
+            waterloo_wait = mins_from_secs(best["timeToStation"])
+            waterloo_summary = (
+                f"Via Waterloo: Mill Hill East train in ~{waterloo_wait} min "
+                f"(Jubilee to Waterloo, 4 min change, then Northern)."
+            )
+
+    # ---------- CHOOSE BEST ROUTE ----------
     options = []
     if direct_wait is not None:
         options.append(("DIRECT", direct_wait))
@@ -153,11 +191,13 @@ def compute_best_route_message() -> str:
         options.append(("CAMDEN", camden_wait))
     if finchley_wait is not None:
         options.append(("FINCHLEY", finchley_wait))
+    if waterloo_wait is not None:
+        options.append(("WATERLOO", waterloo_wait))
 
     if not options:
         return (
-            "I found live trains, but none give a realistic Mill Hill East option "
-            "with your current walk + travel times. Try again in a few minutes."
+            "I found Northern line data, but no realistic Mill Hill East option "
+            "given your walk and travel times. Try again in a few minutes."
         )
 
     best_route, best_wait = min(options, key=lambda x: x[1])
@@ -166,31 +206,41 @@ def compute_best_route_message() -> str:
         recommendation = "✅ Recommendation: Take the DIRECT Mill Hill East train from London Bridge."
     elif best_route == "CAMDEN":
         recommendation = "✅ Recommendation: Go via CAMDEN TOWN (change there)."
-    else:
+    elif best_route == "FINCHLEY":
         recommendation = "✅ Recommendation: Go via FINCHLEY CENTRAL (change there)."
+    else:  # WATERLOO
+        recommendation = "✅ Recommendation: Go via WATERLOO (Jubilee + Northern)."
 
+    # ---------- Final message ----------
     msg = (
         "Live route check: London Bridge → Mill Hill East\n"
-        f"- Walk to London Bridge assumed: {WALK_TO_LB_MIN} min\n"
-        f"- LB → Camden: {LB_TO_CAMDEN_MIN} min, LB → Finchley: {LB_TO_FINCHLEY_MIN} min\n\n"
+        f"- Walk to London Bridge: ~{WALK_TO_LB_MIN} min\n"
+        f"- LB → Camden: {LB_TO_CAMDEN_MIN} min\n"
+        f"- LB → Finchley: {LB_TO_FINCHLEY_MIN} min\n"
+        f"- LB → Waterloo (Jubilee): {LB_TO_WATERLOO_JUB_MIN} min, "
+        f"+ {WATERLOO_INTERCHANGE_MIN} min change at Waterloo\n\n"
         f"{direct_summary}\n"
         f"{camden_summary}\n"
-        f"{finchley_summary}\n\n"
+        f"{finchley_summary}\n"
+        f"{waterloo_summary}\n\n"
         f"{recommendation}\n\n"
-        "(Times are based on TfL's live countdown `timeToStation`, "
-        "plus your walking / travel assumptions.)"
+        "(Based on live TfL `timeToStation` plus your walk / interchange times.)"
     )
 
     return msg
 
 
 # ============================
-# FastAPI endpoint
+# FastAPI endpoint for Twilio
 # ============================
 
 @app.post("/twilio/webhook")
 async def twilio_webhook(From: str = Form(...), Body: str = Form(...)):
     text = Body.strip().lower()
+
+    print("📩 Incoming WhatsApp message")
+    print("From:", From)
+    print("Body:", Body)
 
     if text == "plan":
         reply = compute_best_route_message()
